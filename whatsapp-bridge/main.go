@@ -2793,6 +2793,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 	// Silenciar é app state, não mensagem: a mudança sobe pro WhatsApp e desce em TODOS os
 	// aparelhos deste número. Para LER o que está silenciado não há rota — o próprio
 	// whatsmeow já guarda em whatsmeow_chat_settings (muted_until) no store da conta.
+	registerDeleteRoutes(mux, client, messageStore)
 	mux.HandleFunc("/api/chat/mute", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -3140,6 +3141,9 @@ func main() {
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
 		if handleCallEvent(client, evt) { // ligação recebida ao vivo (calls_ring.go)
+			return
+		}
+		if applyDeleteEvent(messageStore, evt) { // apagou no celular (delete.go)
 			return
 		}
 		switch v := evt.(type) {
