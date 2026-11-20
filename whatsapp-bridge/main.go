@@ -207,7 +207,7 @@ func NewMessageStore(storeDir string) (*MessageStore, error) {
 	// ack: recibo de entrega/leitura das NOSSAS mensagens (1=servidor, 2=entregue, 3=lida).
 	// revoked_at: quando a mensagem foi apagada "para todos". A linha FICA — o leitor marca
 	// "apagada" em cima do conteúdo, que continua visível (decisão do Alan, 03/09/2026).
-	for _, col := range []string{"quoted_id TEXT", "quoted_sender TEXT", "quoted_text TEXT", "transcript TEXT", "ack INTEGER", "revoked_at TIMESTAMP", "forwarded INTEGER"} {
+	for _, col := range []string{"quoted_id TEXT", "quoted_sender TEXT", "quoted_text TEXT", "transcript TEXT", "ack INTEGER", "revoked_at TIMESTAMP", "forwarded INTEGER", "edited_at TIMESTAMP", "pinned_at TIMESTAMP", "pin_expires TIMESTAMP"} {
 		db.Exec("ALTER TABLE messages ADD COLUMN " + col)
 	}
 
@@ -1450,8 +1450,13 @@ func sendWhatsAppPin(client *whatsmeow.Client, messageStore *MessageStore, recip
 	if !unpin {
 		msg.MessageContextInfo = &waProto.MessageContextInfo{MessageAddOnDurationInSecs: proto.Uint32(seconds)}
 	}
-	if _, err := client.SendMessage(context.Background(), chat, msg); err != nil {
+	resp, err := client.SendMessage(context.Background(), chat, msg)
+	if err != nil {
 		return false, fmt.Sprintf("Error sending pin: %v", err)
+	}
+	// o pin que nós mandamos não volta como events.Message: marca local aqui
+	if err := messageStore.SetPinned(messageID, chat.String(), resp.Timestamp, seconds, unpin); err != nil {
+		fmt.Printf("Warning: pin sent but not stored locally: %v\n", err)
 	}
 	return true, "ok"
 }
@@ -1859,7 +1864,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	if msg.Message != nil && (msg.Message.GetReactionMessage() != nil || msg.Message.GetEncReactionMessage() != nil) {
 		return
 	}
-	if applyRevoke(messageStore, chatJID, msg, logger) {
+	if applyRevoke(messageStore, chatJID, msg, logger) || applyEdit(messageStore, chatJID, msg, logger) || applyPin(messageStore, chatJID, msg, logger) {
 		return
 	}
 
@@ -2670,6 +2675,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 	// GET /api/group/info?jid=...@g.us — quem está no grupo (12/10: os agentes chutavam
 	// essa URL sem ela existir; o /api/groups só dá a contagem). Nome sai da agenda do
 	// número (FullName, senão PushName); "" quando o número nunca falou com a gente.
+	registerEditRoutes(mux, client, messageStore)
 	mux.HandleFunc("/api/pin", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
