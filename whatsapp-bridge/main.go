@@ -207,7 +207,7 @@ func NewMessageStore(storeDir string) (*MessageStore, error) {
 	// ack: recibo de entrega/leitura das NOSSAS mensagens (1=servidor, 2=entregue, 3=lida).
 	// revoked_at: quando a mensagem foi apagada "para todos". A linha FICA — o leitor marca
 	// "apagada" em cima do conteúdo, que continua visível (decisão do Alan, 03/09/2026).
-	for _, col := range []string{"quoted_id TEXT", "quoted_sender TEXT", "quoted_text TEXT", "transcript TEXT", "ack INTEGER", "revoked_at TIMESTAMP", "forwarded INTEGER", "edited_at TIMESTAMP", "pinned_at TIMESTAMP", "pin_expires TIMESTAMP"} {
+	for _, col := range []string{"quoted_id TEXT", "quoted_sender TEXT", "quoted_text TEXT", "transcript TEXT", "ack INTEGER", "revoked_at TIMESTAMP", "forwarded INTEGER", "edited_at TIMESTAMP", "pinned_at TIMESTAMP", "pin_expires TIMESTAMP", "album_id TEXT"} {
 		db.Exec("ALTER TABLE messages ADD COLUMN " + col)
 	}
 
@@ -227,6 +227,10 @@ func NewMessageStore(storeDir string) (*MessageStore, error) {
 	`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to create reactions table: %v", err)
+	}
+	if err := migrateRich(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to create poll_votes table: %v", err)
 	}
 
 	return &MessageStore{db: db, storeDir: storeDir}, nil
@@ -667,20 +671,31 @@ func contactText(name, vcard string) string {
 // history sync e a mensagem CITADA chegam embrulhadas — e olhar só a casca dá texto vazio.
 func unwrapMessage(msg *waProto.Message) *waProto.Message {
 	for i := 0; i < 4 && msg != nil; i++ { // teto: envelope dentro de envelope não passa disso
-		switch {
-		case msg.GetEphemeralMessage().GetMessage() != nil:
-			msg = msg.GetEphemeralMessage().GetMessage()
-		case msg.GetViewOnceMessage().GetMessage() != nil:
-			msg = msg.GetViewOnceMessage().GetMessage()
-		case msg.GetViewOnceMessageV2().GetMessage() != nil:
-			msg = msg.GetViewOnceMessageV2().GetMessage()
-		case msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
-			msg = msg.GetDocumentWithCaptionMessage().GetMessage()
-		case msg.GetEditedMessage().GetMessage() != nil:
-			msg = msg.GetEditedMessage().GetMessage()
-		default:
+		next := unwrapOnce(msg)
+		if next == msg {
 			return msg
 		}
+		msg = next
+	}
+	return msg
+}
+
+// unwrapOnce tira UM envelope (ou devolve a própria msg). Foto de álbum chega como
+// AssociatedChildMessage com a mídia de verdade dentro: era descartada (447 no log).
+func unwrapOnce(msg *waProto.Message) *waProto.Message {
+	switch {
+	case msg.GetEphemeralMessage().GetMessage() != nil:
+		return msg.GetEphemeralMessage().GetMessage()
+	case msg.GetViewOnceMessage().GetMessage() != nil:
+		return msg.GetViewOnceMessage().GetMessage()
+	case msg.GetViewOnceMessageV2().GetMessage() != nil:
+		return msg.GetViewOnceMessageV2().GetMessage()
+	case msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
+		return msg.GetDocumentWithCaptionMessage().GetMessage()
+	case msg.GetEditedMessage().GetMessage() != nil:
+		return msg.GetEditedMessage().GetMessage()
+	case msg.GetAssociatedChildMessage().GetMessage() != nil:
+		return msg.GetAssociatedChildMessage().GetMessage()
 	}
 	return msg
 }
@@ -861,6 +876,8 @@ var silentDrop = map[string]bool{
 	"SenderKeyDistributionMessage": true, "StickerSyncRmrMessage": true,
 	"KeepInChatMessage": true, "PinInChatMessage": true,
 	"EventResponseMessage": true, "Call": true,
+	// casca do álbum: só a contagem; as fotos chegam depois, cada uma com album_id
+	"AlbumMessage": true,
 }
 
 // incomingReaction lê ReactionMessage (1:1 e grupo comum) ou EncReactionMessage
@@ -1112,15 +1129,27 @@ type SendMessageRequest struct {
 	Mentions  []string `json:"mentions,omitempty"` // jids mencionados; o texto leva o token @<numero>
 	Sticker   bool     `json:"sticker,omitempty"`  // .webp sai como FIGURINHA (StickerMessage), não como foto
 	Manual    bool     `json:"manual,omitempty"`   // o Alan digitou e enviou pela tela do Clauditor: pula a janela de horário
+	// várias mídias de uma vez: 2+ fotos/vídeos saem como ÁLBUM (legenda = message, na 1ª)
+	MediaPaths []string `json:"media_paths,omitempty"`
+	// >0: sai marcada "Encaminhada" com este score (encaminhar entre contas, pelo Clauditor)
+	Forwarded int `json:"forwarded,omitempty"`
 }
 
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, replyTo string, mentions []string, sticker bool, manual bool) (bool, string) {
+	ok, out, _ := sendMessageWith(client, messageStore, recipient, message, mediaPath, replyTo, mentions, sticker, manual, sendExtra{})
+	return ok, out
+}
+
+// sendMessageWith é o envio de verdade; sendExtra liga encaminhar (score) e filho de álbum.
+// Devolve também o id da mensagem enviada.
+func sendMessageWith(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, replyTo string, mentions []string, sticker bool, manual bool, extra sendExtra) (bool, string, string) {
+	fail := func(m string) (bool, string, string) { return false, m, "" }
 	if !manual && !whatsappSendAllowedAt(time.Now()) {
-		return false, whatsappQuietHoursMessage()
+		return fail(whatsappQuietHoursMessage())
 	}
 	if !client.IsConnected() {
-		return false, "Not connected to WhatsApp"
+		return fail("Not connected to WhatsApp")
 	}
 
 	// Create JID for recipient
@@ -1134,7 +1163,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		// Parse the JID string
 		recipientJID, err = types.ParseJID(recipient)
 		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err)
+			return fail(fmt.Sprintf("Error parsing JID: %v", err))
 		}
 	} else {
 		// Create JID from phone number
@@ -1151,7 +1180,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		// Read media file
 		mediaData, err := os.ReadFile(mediaPath)
 		if err != nil {
-			return false, fmt.Sprintf("Error reading media file: %v", err)
+			return fail(fmt.Sprintf("Error reading media file: %v", err))
 		}
 
 		// Determine media type and mime type based on file extension
@@ -1205,7 +1234,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		// Upload media to WhatsApp servers
 		resp, err := client.Upload(context.Background(), mediaData, mediaType)
 		if err != nil {
-			return false, fmt.Sprintf("Error uploading media: %v", err)
+			return fail(fmt.Sprintf("Error uploading media: %v", err))
 		}
 
 		fmt.Println("Media uploaded", resp)
@@ -1237,7 +1266,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 					seconds = analyzedSeconds
 					waveform = analyzedWaveform
 				} else {
-					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err)
+					return fail(fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err))
 				}
 			} else {
 				fmt.Printf("Not an Ogg Opus file: %s\n", mimeType)
@@ -1267,9 +1296,13 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 				FileLength:    &resp.FileLength,
 			}
 		case mediaType == whatsmeow.MediaDocument:
+			docName := mediaPath[strings.LastIndex(mediaPath, "/")+1:]
+			if extra.FileName != "" {
+				docName = extra.FileName // encaminhado: o nome original, não o do cache local
+			}
 			msg.DocumentMessage = &waProto.DocumentMessage{
-				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
-				FileName:      proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				Title:         proto.String(docName),
+				FileName:      proto.String(docName),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -1287,7 +1320,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		if replyTo != "" {
 			qFromMe, qSender, qText, ok := messageStore.GetMessageQuote(replyTo, recipientJID.String())
 			if !ok {
-				return false, fmt.Sprintf("reply_to %s não está no histórico local desta conversa", replyTo)
+				return fail(fmt.Sprintf("reply_to %s não está no histórico local desta conversa", replyTo))
 			}
 			participant := qSender
 			if qFromMe {
@@ -1319,6 +1352,17 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		msg.Conversation = proto.String(message)
 	}
 
+	if extra.Forwarded > 0 {
+		markForwarded(msg, extra.Forwarded)
+	}
+	if extra.AlbumParent != "" {
+		setAlbumParent(msg, recipientJID.String(), extra.AlbumParent)
+	}
+
+	if mediaPath == "" {
+		addLinkPreview(msg) // URL no texto sai com o cartão da prévia, como no celular
+	}
+
 	// Send message
 	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
 
@@ -1336,7 +1380,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	}
 
 	if err != nil {
-		return false, fmt.Sprintf("Error sending message: %v", err)
+		return fail(fmt.Sprintf("Error sending message: %v", err))
 	}
 
 	// whatsmeow NÃO emite events.Message pro que nós mesmos mandamos — só handleMessage
@@ -1369,11 +1413,16 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		quotedID, quotedSender, quotedText); err != nil {
 		// enviada de verdade — não falha a request, mas avisa que a cópia local faltou
 		fmt.Printf("Warning: message sent but not stored locally: %v\n", err)
+	} else {
+		messageStore.SetForwarded(resp.ID, chatJID, forwardScore(msg))
+		messageStore.SetAlbum(resp.ID, chatJID, albumID(msg))
 	}
+
+	_ = messageStore.SetRich(resp.ID, chatJID, msg) // prévia/enquete; linha ausente = no-op
 
 	// recipientJID, not the requested string: a canonical-JID retry may have re-addressed
 	// the message, and the caller needs the JID the conversation actually lives at.
-	return true, fmt.Sprintf("Message sent to %s", recipientJID)
+	return true, fmt.Sprintf("Message sent to %s", recipientJID), resp.ID
 }
 
 // sendWhatsAppReaction manda uma reação (emoji vazio = tira). Fora da janela de
@@ -1864,6 +1913,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	if msg.Message != nil && (msg.Message.GetReactionMessage() != nil || msg.Message.GetEncReactionMessage() != nil) {
 		return
 	}
+	if handlePollVote(client, messageStore, chatJID, sender, msg, logger) {
+		return
+	}
 	if applyRevoke(messageStore, chatJID, msg, logger) || applyEdit(messageStore, chatJID, msg, logger) || applyPin(messageStore, chatJID, msg, logger) {
 		return
 	}
@@ -1918,6 +1970,12 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 	if err == nil {
 		err = messageStore.SetForwarded(msg.Info.ID, chatJID, forwardScore(msg.Message))
+	}
+	if err == nil {
+		err = messageStore.SetRich(msg.Info.ID, chatJID, msg.Message)
+	}
+	if err == nil {
+		err = messageStore.SetAlbum(msg.Info.ID, chatJID, albumID(msg.Message))
 	}
 	if err != nil {
 		logger.Warnf("Failed to store message: %v", err)
@@ -2400,6 +2458,16 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 			return
 		}
 
+		if len(req.MediaPaths) > 0 {
+			ok, out := sendAlbum(client, messageStore, req.Recipient, req.Message, req.MediaPaths, req.Manual)
+			w.Header().Set("Content-Type", "application/json")
+			if !ok {
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+			json.NewEncoder(w).Encode(SendMessageResponse{Success: ok, Message: out})
+			return
+		}
+
 		if req.Message == "" && req.MediaPath == "" {
 			http.Error(w, "Message or media path is required", http.StatusBadRequest)
 			return
@@ -2408,7 +2476,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath, req.ReplyTo, req.Mentions, req.Sticker, req.Manual)
+		success, message, _ := sendMessageWith(client, messageStore, req.Recipient, req.Message, req.MediaPath, req.ReplyTo, req.Mentions, req.Sticker, req.Manual, sendExtra{Forwarded: req.Forwarded})
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -2424,6 +2492,10 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 			Message: message,
 		})
 	})
+
+	registerForwardRoute(mux, client, messageStore)
+
+	registerRichRoutes(mux, client, messageStore)
 
 	mux.HandleFunc("/api/react", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -3535,6 +3607,13 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				)
 				if err == nil {
 					err = messageStore.SetForwarded(msgID, chatJID, forwardScore(msg.Message.Message))
+				}
+				if err == nil {
+					err = messageStore.SetRich(msgID, chatJID, msg.Message.Message)
+					storeHistoryPollUpdates(messageStore, chatJID, client.Store.ID.User, msg.Message)
+				}
+				if err == nil {
+					err = messageStore.SetAlbum(msgID, chatJID, albumID(msg.Message.Message))
 				}
 				if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)
