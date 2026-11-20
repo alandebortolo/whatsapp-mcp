@@ -270,6 +270,18 @@ func sendRich(client *whatsmeow.Client, store *MessageStore, req richRequest) (b
 		if fromMe {
 			info.Sender = client.Store.ID.ToNonAD()
 		}
+		// O voto é cifrado com (nosso id, autor da enquete). Quem recebe decifra com o
+		// LID de quem votou: cifrar pelo telefone dava "message authentication failed"
+		// (prova real 20/11). Com o autor em LID, o whatsmeow cifra com o nosso LID.
+		if info.Sender.Server == types.DefaultUserServer {
+			if fromMe {
+				if lid := client.Store.GetLID(); !lid.IsEmpty() {
+					info.Sender = lid.ToNonAD()
+				}
+			} else if lid, err := client.Store.LIDs.GetLIDForPN(context.Background(), info.Sender); err == nil && !lid.IsEmpty() {
+				info.Sender = lid
+			}
+		}
 		msg, err := client.BuildPollVote(context.Background(), info, v.Options)
 		if err != nil {
 			return false, fmt.Sprintf("Error building vote: %v", err)
