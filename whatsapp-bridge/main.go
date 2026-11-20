@@ -228,10 +228,6 @@ func NewMessageStore(storeDir string) (*MessageStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to create reactions table: %v", err)
 	}
-	if err := migrateRich(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("failed to create poll_votes table: %v", err)
-	}
 
 	return &MessageStore{db: db, storeDir: storeDir}, nil
 }
