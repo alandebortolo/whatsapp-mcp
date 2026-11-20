@@ -207,7 +207,7 @@ func NewMessageStore(storeDir string) (*MessageStore, error) {
 	// ack: recibo de entrega/leitura das NOSSAS mensagens (1=servidor, 2=entregue, 3=lida).
 	// revoked_at: quando a mensagem foi apagada "para todos". A linha FICA — o leitor marca
 	// "apagada" em cima do conteúdo, que continua visível (decisão do Alan, 03/09/2026).
-	for _, col := range []string{"quoted_id TEXT", "quoted_sender TEXT", "quoted_text TEXT", "transcript TEXT", "ack INTEGER", "revoked_at TIMESTAMP"} {
+	for _, col := range []string{"quoted_id TEXT", "quoted_sender TEXT", "quoted_text TEXT", "transcript TEXT", "ack INTEGER", "revoked_at TIMESTAMP", "forwarded INTEGER"} {
 		db.Exec("ALTER TABLE messages ADD COLUMN " + col)
 	}
 
@@ -401,6 +401,17 @@ func receiptAck(t types.ReceiptType) int {
 	default:
 		return 0
 	}
+}
+
+// SetForwarded grava o forwarding score (ver forwardScore). Fora do UPSERT como o
+// transcript: só escreve quando há marca, então reentrega sem ContextInfo não apaga.
+func (store *MessageStore) SetForwarded(id, chatJID string, score int) error {
+	if score <= 0 {
+		return nil
+	}
+	_, err := store.db.Exec(
+		`UPDATE messages SET forwarded = ? WHERE id = ? AND chat_jid = ?`, score, id, chatJID)
+	return err
 }
 
 // SetTranscript grava a transcrição do áudio na linha dele. Fica fora do UPSERT do
@@ -989,6 +1000,29 @@ func firstNonEmpty(vals ...string) string {
 // (casa com messages.id), quem a escreveu e um retrato do texto dela: o retrato cobre
 // citação de mensagem que nunca entrou no nosso store (anterior à ponte, ou apagada).
 func quotedContextInfo(msg *waProto.Message) *waProto.ContextInfo {
+	ci := messageContextInfo(msg)
+	if ci.GetStanzaID() == "" {
+		return nil // ContextInfo sem stanza id é menção/encaminhamento, não citação
+	}
+	return ci
+}
+
+// forwardScore: 0 = não encaminhada; 1..3 = "Encaminhada"; >=4 = "Encaminhada com
+// frequência" (mesmo corte do WhatsApp). Mensagem marcada sem score conta como 1.
+func forwardScore(msg *waProto.Message) int {
+	ci := messageContextInfo(msg)
+	if !ci.GetIsForwarded() {
+		return 0
+	}
+	if s := int(ci.GetForwardingScore()); s > 0 {
+		return s
+	}
+	return 1
+}
+
+// messageContextInfo acha o ContextInfo pendurado no tipo da mensagem (citação,
+// encaminhamento e menção moram nele).
+func messageContextInfo(msg *waProto.Message) *waProto.ContextInfo {
 	if msg == nil {
 		return nil
 	}
@@ -1025,9 +1059,10 @@ func quotedContextInfo(msg *waProto.Message) *waProto.ContextInfo {
 		ci = msg.GetInteractiveMessage().GetContextInfo()
 	case msg.GetTemplateMessage() != nil:
 		ci = msg.GetTemplateMessage().GetContextInfo()
-	}
-	if ci.GetStanzaID() == "" {
-		return nil // ContextInfo sem stanza id é menção/encaminhamento, não citação
+	case msg.GetLocationMessage() != nil:
+		ci = msg.GetLocationMessage().GetContextInfo()
+	case msg.GetContactMessage() != nil:
+		ci = msg.GetContactMessage().GetContextInfo()
 	}
 	return ci
 }
@@ -1876,6 +1911,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		quotedText,
 	)
 
+	if err == nil {
+		err = messageStore.SetForwarded(msg.Info.ID, chatJID, forwardScore(msg.Message))
+	}
 	if err != nil {
 		logger.Warnf("Failed to store message: %v", err)
 	} else {
@@ -3489,6 +3527,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					quotedSender,
 					quotedText,
 				)
+				if err == nil {
+					err = messageStore.SetForwarded(msgID, chatJID, forwardScore(msg.Message.Message))
+				}
 				if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)
 				} else {

@@ -189,3 +189,61 @@ func TestMergeChat(t *testing.T) {
 		t.Fatalf("2ª fusão: n=%d err=%v", n, err)
 	}
 }
+
+func TestForwardScore(t *testing.T) {
+	txt := func(fw bool, score uint32) *waProto.Message {
+		return &waProto.Message{ExtendedTextMessage: &waProto.ExtendedTextMessage{
+			Text:        proto.String("oi"),
+			ContextInfo: &waProto.ContextInfo{IsForwarded: proto.Bool(fw), ForwardingScore: proto.Uint32(score)}}}
+	}
+	cases := []struct {
+		name string
+		msg  *waProto.Message
+		want int
+	}{
+		{"texto puro", &waProto.Message{Conversation: proto.String("oi")}, 0},
+		{"não encaminhada", txt(false, 0), 0},
+		{"encaminhada sem score", txt(true, 0), 1},
+		{"encaminhada com frequência", txt(true, 5), 5},
+		{"imagem encaminhada", &waProto.Message{ImageMessage: &waProto.ImageMessage{
+			ContextInfo: &waProto.ContextInfo{IsForwarded: proto.Bool(true), ForwardingScore: proto.Uint32(2)}}}, 2},
+		{"efêmera embrulhada", &waProto.Message{EphemeralMessage: &waProto.FutureProofMessage{Message: txt(true, 1)}}, 1},
+	}
+	for _, c := range cases {
+		if got := forwardScore(c.msg); got != c.want {
+			t.Errorf("%s: forwardScore = %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+func TestSetForwardedNaoApagaNaReentrega(t *testing.T) {
+	store, err := NewMessageStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	chat := "5527999999999@s.whatsapp.net"
+	t0 := time.Date(2026, 11, 20, 11, 48, 0, 0, time.UTC)
+	if err := store.StoreChat(chat, "Fulano", t0); err != nil {
+		t.Fatal(err)
+	}
+	put := func() {
+		if err := store.StoreMessage("f1", chat, "5527999999999", "msg do cliente", t0, false,
+			"", "", "", nil, nil, nil, 0, "", "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put()
+	if err := store.SetForwarded("f1", chat, 5); err != nil {
+		t.Fatal(err)
+	}
+	put() // reentrega
+	_ = store.SetForwarded("f1", chat, 0)
+	var got int
+	if err := store.db.QueryRow(`SELECT IFNULL(forwarded,0) FROM messages WHERE id='f1'`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != 5 {
+		t.Fatalf("forwarded = %d, want 5", got)
+	}
+}
