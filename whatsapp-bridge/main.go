@@ -2434,6 +2434,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 			"connected": client.IsConnected(),
 			"logged_in": client.IsLoggedIn(),
 			"jid":       jid,
+			"ban":       banInfo(),
 		})
 	})
 
@@ -3279,10 +3280,15 @@ func main() {
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
+			clearBan()
 			go mergeLIDChats(client, messageStore, logger)
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
+
+		case *events.TemporaryBan:
+			logger.Warnf("WhatsApp restringiu o número: %v", v)
+			noteBan(v)
 		}
 	})
 
