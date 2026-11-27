@@ -167,18 +167,20 @@ func TestMergeChat(t *testing.T) {
 	must(store.StoreMessage("B", lid, "me", "boa noite", t0.Add(time.Minute), true, "", "", "", nil, nil, nil, 0, "", "", ""))
 	must(store.StoreMessage("A", lid, "556492149026", "oi", t0, false, "", "", "", nil, nil, nil, 0, "", "", ""))
 	must(store.StoreReaction(lid, "B", "556492149026", "👍", t0, false))
+	must(store.SetReceipt(lid, "B", "556492149026", 3, t0))
 
 	n, err := store.MergeChat(lid, pn)
 	must(err)
 	if n != 1 {
 		t.Fatalf("moved=%d, want 1", n)
 	}
-	var msgs, chats, reacts int
+	var msgs, chats, reacts, reads int
 	store.db.QueryRow("SELECT count(*) FROM messages WHERE chat_jid=?", pn).Scan(&msgs)
 	store.db.QueryRow("SELECT count(*) FROM chats").Scan(&chats)
 	store.db.QueryRow("SELECT count(*) FROM reactions WHERE chat_jid=?", pn).Scan(&reacts)
-	if msgs != 2 || chats != 1 || reacts != 1 {
-		t.Fatalf("msgs=%d chats=%d reacts=%d, want 2/1/1", msgs, chats, reacts)
+	store.db.QueryRow("SELECT count(*) FROM receipts WHERE chat_jid=?", pn).Scan(&reads)
+	if msgs != 2 || chats != 1 || reacts != 1 || reads != 1 {
+		t.Fatalf("msgs=%d chats=%d reacts=%d reads=%d, want 2/1/1/1", msgs, chats, reacts, reads)
 	}
 	var left int
 	store.db.QueryRow("SELECT count(*) FROM messages WHERE chat_jid=?", lid).Scan(&left)

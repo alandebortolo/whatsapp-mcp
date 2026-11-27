@@ -211,6 +211,24 @@ func NewMessageStore(storeDir string) (*MessageStore, error) {
 		db.Exec("ALTER TABLE messages ADD COLUMN " + col)
 	}
 
+	// Quem leu (ou recebeu) cada mensagem nossa num grupo. O `messages.ack` continua
+	// sendo o máximo (1 pessoa já pinta o tick); esta tabela é a lista da bolha.
+	// Store antigo não tem a tabela até este open: o Clauditor lê vazio e a bolha
+	// fica só com os ticks. Não é retroativo.
+	if _, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS receipts (
+			chat_jid TEXT NOT NULL,
+			message_id TEXT NOT NULL,
+			sender TEXT NOT NULL,
+			ack INTEGER NOT NULL,
+			timestamp TIMESTAMP,
+			PRIMARY KEY (chat_jid, message_id, sender)
+		);
+	`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to create receipts table: %v", err)
+	}
+
 	// Reação não é mensagem: uma por pessoa por alvo (o WhatsApp só deixa uma). Emoji
 	// vazio = a pessoa tirou a reação. Sem FK pra messages: a alvo pode não estar no
 	// store (anterior à ponte, ou history sync ainda não trouxe).
@@ -287,9 +305,13 @@ func (store *MessageStore) MergeChat(from, to string) (int64, error) {
 	if _, err = tx.Exec("UPDATE OR IGNORE reactions SET chat_jid = ? WHERE chat_jid = ?", to, from); err != nil {
 		return 0, err
 	}
+	if _, err = tx.Exec("UPDATE OR IGNORE receipts SET chat_jid = ? WHERE chat_jid = ?", to, from); err != nil {
+		return 0, err
+	}
 	for _, q := range []string{
 		"DELETE FROM messages WHERE chat_jid = ?",
 		"DELETE FROM reactions WHERE chat_jid = ?",
+		"DELETE FROM receipts WHERE chat_jid = ?",
 		"DELETE FROM chats WHERE jid = ?",
 	} {
 		if _, err = tx.Exec(q, from); err != nil {
@@ -390,6 +412,23 @@ func (store *MessageStore) SetAck(id, chatJID string, ack int) error {
 	_, err := store.db.Exec(
 		`UPDATE messages SET ack = ? WHERE id = ? AND chat_jid = ? AND is_from_me = 1 AND IFNULL(ack, 0) < ?`,
 		ack, id, chatJID, ack)
+	return err
+}
+
+// SetReceipt guarda quem entregou (2) ou leu (3) uma mensagem nossa. O ack nunca
+// desce: um "entregue" que chega depois do "lido" não apaga a pessoa da lista.
+// `sender` é o user do telefone, ou `user@lid` quando o mapa ainda não tem o número.
+func (store *MessageStore) SetReceipt(chatJID, messageID, sender string, ack int, ts time.Time) error {
+	if chatJID == "" || messageID == "" || sender == "" || ack < 2 || ack > 3 {
+		return nil
+	}
+	_, err := store.db.Exec(`
+		INSERT INTO receipts (chat_jid, message_id, sender, ack, timestamp)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(chat_jid, message_id, sender) DO UPDATE SET
+			timestamp = CASE WHEN excluded.ack >= receipts.ack THEN excluded.timestamp ELSE receipts.timestamp END,
+			ack = MAX(receipts.ack, excluded.ack)`,
+		chatJID, messageID, sender, ack, ts)
 	return err
 }
 
@@ -1868,6 +1907,29 @@ func resolveJID(client *whatsmeow.Client, jid types.JID) types.JID {
 // Recibo de entrega/leitura das mensagens que NÓS mandamos. Chat pode chegar
 // como LID: resolve pra o mesmo JID que o StoreMessage gravou, e tenta o
 // original se o resolve falhar (mensagem antiga no store ainda em LID).
+// receiptWho é a pessoa do grupo que entregou ou leu. Recibo do nosso outro
+// aparelho não entra. LID sem telefone fica `user@lid` para o Clauditor achar
+// o nome depois; com SenderAlt em telefone, vale o telefone.
+func receiptWho(client *whatsmeow.Client, evt *events.Receipt) string {
+	if evt == nil || evt.IsFromMe {
+		return ""
+	}
+	s := evt.Sender
+	if s.Server == types.HiddenUserServer && client != nil {
+		s = resolveJID(client, s)
+	}
+	if s.Server == types.HiddenUserServer && !evt.SenderAlt.IsEmpty() && evt.SenderAlt.Server != types.HiddenUserServer {
+		s = evt.SenderAlt
+	}
+	if s.User == "" {
+		return ""
+	}
+	if s.Server == types.HiddenUserServer {
+		return s.User + "@lid"
+	}
+	return s.User
+}
+
 func handleReceipt(client *whatsmeow.Client, messageStore *MessageStore, evt *events.Receipt, logger waLog.Logger) {
 	ack := receiptAck(evt.Type)
 	if ack == 0 || len(evt.MessageIDs) == 0 {
@@ -1876,6 +1938,14 @@ func handleReceipt(client *whatsmeow.Client, messageStore *MessageStore, evt *ev
 	chat := resolveJID(client, evt.Chat).ToNonAD()
 	chatJID := chat.String()
 	alt := evt.Chat.ToNonAD().String()
+	who := ""
+	if evt.IsGroup {
+		who = receiptWho(client, evt)
+	}
+	when := evt.Timestamp
+	if when.IsZero() {
+		when = time.Now()
+	}
 	for _, id := range evt.MessageIDs {
 		if err := messageStore.SetAck(string(id), chatJID, ack); err != nil {
 			logger.Warnf("Failed to store receipt %s %s: %v", id, chatJID, err)
@@ -1883,6 +1953,17 @@ func handleReceipt(client *whatsmeow.Client, messageStore *MessageStore, evt *ev
 		if alt != chatJID {
 			if err := messageStore.SetAck(string(id), alt, ack); err != nil {
 				logger.Warnf("Failed to store receipt %s %s: %v", id, alt, err)
+			}
+		}
+		if who == "" {
+			continue
+		}
+		if err := messageStore.SetReceipt(chatJID, string(id), who, ack, when); err != nil {
+			logger.Warnf("Failed to store reader %s %s: %v", id, who, err)
+		}
+		if alt != chatJID {
+			if err := messageStore.SetReceipt(alt, string(id), who, ack, when); err != nil {
+				logger.Warnf("Failed to store reader %s %s: %v", id, who, err)
 			}
 		}
 	}

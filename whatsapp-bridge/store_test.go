@@ -12,6 +12,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -301,6 +302,68 @@ func TestSetTranscriptSurvivesRedelivery(t *testing.T) {
 	}
 	if tr.String != "oi, tudo bem?" {
 		t.Errorf("transcrição sumiu na reentrega: %q", tr.String)
+	}
+}
+
+func TestReceiptWhoAndSetReceipt(t *testing.T) {
+	phone := &events.Receipt{}
+	phone.Sender = types.NewJID("5511999887766", types.DefaultUserServer)
+	if got := receiptWho(nil, phone); got != "5511999887766" {
+		t.Fatalf("telefone: %q", got)
+	}
+	phone.IsFromMe = true
+	if got := receiptWho(nil, phone); got != "" {
+		t.Fatalf("recibo nosso não é leitor: %q", got)
+	}
+	lid := &events.Receipt{}
+	lid.Sender = types.NewJID("209796401733712", types.HiddenUserServer)
+	if got := receiptWho(nil, lid); got != "209796401733712@lid" {
+		t.Fatalf("lid: %q", got)
+	}
+	lid.SenderAlt = types.NewJID("5511999887766", types.DefaultUserServer)
+	if got := receiptWho(nil, lid); got != "5511999887766" {
+		t.Fatalf("lid com telefone: %q", got)
+	}
+
+	s, err := NewMessageStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	jid := "1203630@g.us"
+	now := time.Now().UTC().Truncate(time.Second)
+	later := now.Add(time.Minute)
+	if err := s.StoreChat(jid, "G", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetReceipt(jid, "m1", "5511", 2, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetReceipt(jid, "m1", "5511", 3, later); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetReceipt(jid, "m1", "5511", 2, later.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetReceipt(jid, "m1", "5522", 3, later); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetReceipt(jid, "", "5522", 3, later); err != nil {
+		t.Fatal(err)
+	}
+	var n, ack int
+	if err := s.db.QueryRow("SELECT count(*), MAX(ack) FROM receipts WHERE message_id='m1' AND sender='5511'").Scan(&n, &ack); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || ack != 3 {
+		t.Fatalf("entregue depois de lida não pode descer: n=%d ack=%d", n, ack)
+	}
+	var others int
+	if err := s.db.QueryRow("SELECT count(*) FROM receipts").Scan(&others); err != nil {
+		t.Fatal(err)
+	}
+	if others != 2 {
+		t.Fatalf("duas pessoas, veio %d", others)
 	}
 }
 
