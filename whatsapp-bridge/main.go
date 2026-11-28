@@ -3280,6 +3280,10 @@ func main() {
 		logger.Errorf("Invalid runtime configuration: %v", err)
 		return
 	}
+	if os.Getenv("WHATSAPP_MODE") == "cloud" { // conexão oficial da Meta (cloud.go): sem whatsmeow
+		runCloud(cfg)
+		return
+	}
 	logger.Infof("Starting WhatsApp client for %s (store=%s, bind=%s, port=%d)...",
 		cfg.AccountName, cfg.StoreDir, cfg.BindAddress, cfg.Port)
 
