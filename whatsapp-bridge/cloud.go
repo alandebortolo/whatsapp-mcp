@@ -54,6 +54,7 @@ type cloudNumber struct {
 
 type cloudBridge struct {
 	api, token, number string
+	machine            string // o servidor amarra o token a um computador: sem o header leva 409
 	store              *MessageStore
 	hc                 *http.Client
 
@@ -84,6 +85,9 @@ func (c *cloudBridge) url(path string) string {
 func (c *cloudBridge) do(req *http.Request) ([]byte, error) {
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "application/json")
+	if c.machine != "" {
+		req.Header.Set("X-Clauditor-Machine", c.machine)
+	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("o servidor do Clauditor não respondeu agora")
@@ -475,7 +479,7 @@ func (c *cloudBridge) download(messageID, chatJID string) (string, string, error
 // runCloud é o main() do modo oficial: store, servidor HTTP local e o laço de busca.
 func runCloud(cfg runtimeConfig) {
 	c := &cloudBridge{api: os.Getenv("WHATSAPP_CLOUD_API"), token: os.Getenv("WHATSAPP_CLOUD_TOKEN"),
-		number: os.Getenv("WHATSAPP_CLOUD_NUMBER"), hc: &http.Client{Timeout: 60 * time.Second}}
+		number: os.Getenv("WHATSAPP_CLOUD_NUMBER"), machine: os.Getenv("WHATSAPP_CLOUD_MACHINE"), hc: &http.Client{Timeout: 60 * time.Second}}
 	if c.api == "" || c.token == "" || c.number == "" {
 		fmt.Println("[cloud] faltam WHATSAPP_CLOUD_API, WHATSAPP_CLOUD_TOKEN ou WHATSAPP_CLOUD_NUMBER")
 		os.Exit(2)

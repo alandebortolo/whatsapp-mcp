@@ -13,7 +13,7 @@ import (
 // servidor do Clauditor de mentira: entrega uma fila e registra o ack e o envio
 func fakeCloudServer(t *testing.T, events []cloudEvent, acked *[]int64, sent *[]map[string]string) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer TOK" {
+		if r.Header.Get("Authorization") != "Bearer TOK" || r.Header.Get("X-Clauditor-Machine") != "MAQ" {
 			w.WriteHeader(401)
 			return
 		}
@@ -58,7 +58,7 @@ func TestCloudBridgeIdaEVolta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &cloudBridge{api: srv.URL, token: "TOK", number: "7", store: store, hc: srv.Client()}
+	c := &cloudBridge{api: srv.URL, token: "TOK", machine: "MAQ", number: "7", store: store, hc: srv.Client()}
 
 	// a resposta sai antes do recibo de falha chegar (o status do wamid.OUT tem de achar a linha)
 	h := c.mux()
