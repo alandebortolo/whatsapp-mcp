@@ -1573,7 +1573,9 @@ func applyGroupSettings(client *whatsmeow.Client, group types.JID, name, descrip
 			if err != nil {
 				return done, fmt.Errorf("foto: %w", err)
 			}
-			data = b
+			if data, err = groupPhotoJPEG(b); err != nil {
+				return done, fmt.Errorf("foto: %w", err)
+			}
 		}
 		if _, err := client.SetGroupPhoto(ctx, group, data); err != nil {
 			return done, fmt.Errorf("foto: %w", err)
@@ -2913,6 +2915,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 			return
 		}
 		members := make([]map[string]interface{}, 0, len(info.Participants))
+		me, myLID := myIDs(client)
 		for _, p := range info.Participants {
 			name := ""
 			for _, j := range []types.JID{p.PhoneNumber, p.JID, p.LID} {
@@ -2931,6 +2934,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 			members = append(members, map[string]interface{}{
 				"jid": p.JID.String(), "phone": p.PhoneNumber.User, "lid": p.LID.User,
 				"admin": p.IsAdmin || p.IsSuperAdmin, "superadmin": p.IsSuperAdmin, "name": name,
+				"me": isMeParticipant(me, myLID, p),
 			})
 		}
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -2940,8 +2944,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 		})
 	})
 
-	// GET /api/group/invite?jid=...@g.us — link de convite (precisa ser admin). É a saída
-	// quando o add volta 403: o número só aceita grupo de contato salvo.
+	// GET /api/group/invite?jid=...@g.us[&reset=1] — link de convite (precisa ser admin). É a
+	// saída quando o add volta 403: o número só aceita grupo de contato salvo. reset=1 revoga
+	// o link atual (quem tem o antigo não entra mais) e devolve o novo.
 	mux.HandleFunc("/api/group/invite", func(w http.ResponseWriter, r *http.Request) {
 		group, err := parseGroupJID(r.URL.Query().Get("jid"))
 		if err != nil {
@@ -2949,7 +2954,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		link, err := client.GetGroupInviteLink(context.Background(), group, false)
+		link, err := client.GetGroupInviteLink(context.Background(), group, r.URL.Query().Get("reset") == "1")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(SendMessageResponse{Success: false, Message: err.Error()})
