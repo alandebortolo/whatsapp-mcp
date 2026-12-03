@@ -251,6 +251,10 @@ func NewMessageStore(storeDir string) (*MessageStore, error) {
 		return nil, fmt.Errorf("failed to create poll_votes table: %v", err)
 	}
 
+	if err := migrateArchive(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to create archive state: %v", err)
+	}
 	return &MessageStore{db: db, storeDir: storeDir}, nil
 }
 
@@ -2007,6 +2011,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	}
 
 	// Get appropriate chat name (pass nil for conversation since we don't have one for regular messages)
+	if err := handleArchiveIncoming(client, messageStore, chat, msg); err != nil {
+		logger.Errorf("archive incoming %s: %v", chatJID, err)
+	}
 	name := GetChatName(client, messageStore, chat, chatJID, nil, sender, logger)
 
 	// Update chat in database with the message timestamp (keeps last message time updated)
@@ -3003,6 +3010,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 	// aparelhos deste número. Para LER o que está silenciado não há rota — o próprio
 	// whatsmeow já guarda em whatsmeow_chat_settings (muted_until) no store da conta.
 	registerDeleteRoutes(mux, client, messageStore)
+	registerArchiveRoutes(mux, client, messageStore)
 	mux.HandleFunc("/api/chat/mute", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -3352,7 +3360,14 @@ func main() {
 	defer messageStore.Close()
 
 	// Setup event handling for messages and history sync
+	client.EmitAppStateEventsOnFullSync = true
 	client.AddEventHandler(func(evt interface{}) {
+		if handled, err := applyArchiveEvent(messageStore, func(j types.JID) types.JID { return resolveJID(client, j) }, evt); handled {
+			if err != nil {
+				logger.Errorf("archive/read app state sync: %v", err)
+			}
+			return
+		}
 		if handleBlocklistEvent(evt) { // bloqueados alterados em outro aparelho (blocklist.go)
 			return
 		}
@@ -3381,6 +3396,11 @@ func main() {
 			logger.Infof("Connected to WhatsApp")
 			clearBan()
 			go mergeLIDChats(client, messageStore, logger)
+			go func() {
+				if err := bootstrapArchive(client, messageStore); err != nil {
+					logger.Errorf("archive bootstrap: %v", err)
+				}
+			}()
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
