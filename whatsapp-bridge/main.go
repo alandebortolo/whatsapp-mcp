@@ -2578,6 +2578,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 	registerForwardRoute(mux, client, messageStore)
 
 	registerRichRoutes(mux, client, messageStore)
+	registerProfileRoutes(mux, client)
 
 	mux.HandleFunc("/api/react", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
