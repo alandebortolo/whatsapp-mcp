@@ -562,8 +562,11 @@ func (store *MessageStore) GetMessageMeta(id, chatJID string) (fromMe bool, send
 // resposta-citação precisa (StanzaID vem do caller, Participant do sender, QuotedMessage do content).
 func (store *MessageStore) GetMessageQuote(id, chatJID string) (fromMe bool, sender, content string, ok bool) {
 	err := store.db.QueryRow(
-		`SELECT is_from_me, IFNULL(sender, ''), IFNULL(content, '') FROM messages WHERE id = ? AND chat_jid = ?`,
-		id, chatJID,
+		`SELECT m.is_from_me, IFNULL(m.sender, ''), IFNULL(m.content, '') FROM messages m
+		WHERE m.id = ? AND m.chat_jid = ?
+		AND NOT EXISTS (SELECT 1 FROM view_once_messages v WHERE v.chat_jid=m.chat_jid AND v.message_id=m.id)
+		AND NOT EXISTS (SELECT 1 FROM message_expiration e WHERE e.chat_jid=m.chat_jid AND e.message_id=m.id AND e.expires_at<=?)`,
+		id, chatJID, time.Now().Unix(),
 	).Scan(&fromMe, &sender, &content)
 	return fromMe, sender, content, err == nil
 }

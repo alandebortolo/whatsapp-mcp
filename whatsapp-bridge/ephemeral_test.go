@@ -184,6 +184,38 @@ func TestEphemeralReadReceiptAndLIDMerge(t *testing.T) {
 	}
 }
 
+func TestEphemeralQuoteCannotExposeProtectedContent(t *testing.T) {
+	s, err := NewMessageStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	chat := "1@s.whatsapp.net"
+	now := time.Now()
+	if err := s.StoreChat(chat, "QA", now); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"normal", "expired", "once"} {
+		if err := s.StoreMessage(id, chat, "1", "secret "+id, now, false, "", "", "", nil, nil, nil, 0, "", "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO message_expiration(chat_jid,message_id,expires_at) VALUES(?,?,?)`, chat, "expired", now.Unix()-1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.markViewOnce(chat, "once"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, text, ok := s.GetMessageQuote("normal", chat); !ok || text != "secret normal" {
+		t.Fatalf("normal quote lost: %q %v", text, ok)
+	}
+	for _, id := range []string{"expired", "once"} {
+		if _, _, text, ok := s.GetMessageQuote(id, chat); ok || text != "" {
+			t.Fatalf("protected quote %s leaked: %q %v", id, text, ok)
+		}
+	}
+}
+
 func TestEphemeralTimerAndEnvelope(t *testing.T) {
 	s, err := NewMessageStore(t.TempDir())
 	if err != nil {
