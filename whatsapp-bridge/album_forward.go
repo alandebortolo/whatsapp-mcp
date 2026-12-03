@@ -24,6 +24,7 @@ import (
 )
 
 type sendExtra struct {
+	ViewOnce    bool
 	Forwarded   int    // >0: sai marcada "Encaminhada" com este score
 	AlbumParent string // id da casca do álbum: a mídia sai como foto do álbum
 	FileName    string // documento encaminhado leva o nome original
@@ -179,6 +180,9 @@ func forwardStored(client *whatsmeow.Client, store *MessageStore, chatJID, id st
 	}
 	if err != nil {
 		return fail("mensagem não está no histórico local desta conversa")
+	}
+	if err := store.checkNotExpired(chatJID, id); err != nil {
+		return fail(err.Error())
 	}
 	path := ""
 	if mediaType != "" {

@@ -35,6 +35,9 @@ func testStore(t *testing.T) *MessageStore {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	if err := migrateEphemeral(db); err != nil {
+		t.Fatal(err)
+	}
 	return &MessageStore{db: db, storeDir: t.TempDir()}
 }
 

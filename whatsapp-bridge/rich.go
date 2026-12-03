@@ -303,12 +303,18 @@ func sendRich(client *whatsmeow.Client, store *MessageStore, req richRequest) (b
 	if err != nil {
 		return false, err.Error()
 	}
+	if err := store.prepareEphemeral(resolveJID(client, chat).ToNonAD().String(), msg, false); err != nil {
+		return false, err.Error()
+	}
 	resp, err := client.SendMessage(context.Background(), chat, msg)
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
 	}
 	// Mesma gravação do sendWhatsAppMessage: o whatsmeow não ecoa o que nós mandamos.
 	chatJID := resolveJID(client, chat).ToNonAD().String()
+	if err := store.recordExpiration(chatJID, resp.ID, msg, resp.Timestamp); err != nil {
+		return false, fmt.Sprintf("message sent, expiry storage: %v", err)
+	}
 	if err := store.TouchChat(chatJID, chat.User, resp.Timestamp); err != nil {
 		fmt.Printf("Warning: message sent but chat not touched: %v\n", err)
 	}

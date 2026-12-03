@@ -255,6 +255,10 @@ func NewMessageStore(storeDir string) (*MessageStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to create archive state: %v", err)
 	}
+	if err := migrateEphemeral(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("ephemeral migration: %w", err)
+	}
 	return &MessageStore{db: db, storeDir: storeDir}, nil
 }
 
@@ -294,6 +298,9 @@ func (store *MessageStore) MergeChat(from, to string) (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
+	if err := mergeEphemeral(tx, from, to); err != nil {
+		return 0, err
+	}
 	// destino primeiro (FK de messages.chat_jid); o horário fica o mais novo dos dois
 	if _, err = tx.Exec(`INSERT INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)
 		ON CONFLICT(jid) DO UPDATE SET last_message_time = max(coalesce(last_message_time, ''), excluded.last_message_time)`,
@@ -374,6 +381,14 @@ func (store *MessageStore) TouchChat(jid, fallbackName string, lastMessageTime t
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
 	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64,
 	quotedID, quotedSender, quotedText string) error {
+	if err := store.checkNotExpired(chatJID, id); err != nil {
+		return err
+	}
+	if once, err := store.viewOnce(chatJID, id); err != nil {
+		return err
+	} else if once {
+		content, filename, quotedText = "", "", ""
+	}
 	// Only store if there's actual content or media
 	if content == "" && mediaType == "" {
 		return nil
@@ -606,6 +621,9 @@ func extractTextContent(msg *waProto.Message) string {
 	if msg == nil {
 		return ""
 	}
+	if isViewOnce(msg) {
+		return ""
+	}
 	msg = unwrapMessage(msg)
 
 	// Try to get text content
@@ -733,6 +751,8 @@ func unwrapOnce(msg *waProto.Message) *waProto.Message {
 		return msg.GetViewOnceMessage().GetMessage()
 	case msg.GetViewOnceMessageV2().GetMessage() != nil:
 		return msg.GetViewOnceMessageV2().GetMessage()
+	case msg.GetViewOnceMessageV2Extension().GetMessage() != nil:
+		return msg.GetViewOnceMessageV2Extension().GetMessage()
 	case msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
 		return msg.GetDocumentWithCaptionMessage().GetMessage()
 	case msg.GetEditedMessage().GetMessage() != nil:
@@ -1123,6 +1143,12 @@ func messageContextInfo(msg *waProto.Message) *waProto.ContextInfo {
 		ci = msg.GetLocationMessage().GetContextInfo()
 	case msg.GetContactMessage() != nil:
 		ci = msg.GetContactMessage().GetContextInfo()
+	case msg.GetPollCreationMessage() != nil:
+		ci = msg.GetPollCreationMessage().GetContextInfo()
+	case msg.GetPollCreationMessageV2() != nil:
+		ci = msg.GetPollCreationMessageV2().GetContextInfo()
+	case msg.GetPollCreationMessageV3() != nil:
+		ci = msg.GetPollCreationMessageV3().GetContextInfo()
 	}
 	return ci
 }
@@ -1175,7 +1201,8 @@ type SendMessageRequest struct {
 	// várias mídias de uma vez: 2+ fotos/vídeos saem como ÁLBUM (legenda = message, na 1ª)
 	MediaPaths []string `json:"media_paths,omitempty"`
 	// >0: sai marcada "Encaminhada" com este score (encaminhar entre contas, pelo Clauditor)
-	Forwarded int `json:"forwarded,omitempty"`
+	Forwarded int  `json:"forwarded,omitempty"`
+	ViewOnce  bool `json:"view_once,omitempty"`
 }
 
 // Function to send a WhatsApp message
@@ -1409,6 +1436,9 @@ func sendMessageWith(client *whatsmeow.Client, messageStore *MessageStore, recip
 		addLinkPreview(msg) // URL no texto sai com o cartão da prévia, como no celular
 	}
 
+	if err := messageStore.prepareEphemeral(resolveJID(client, recipientJID).ToNonAD().String(), msg, extra.ViewOnce); err != nil {
+		return fail(err.Error())
+	}
 	// Send message
 	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
 
@@ -1453,6 +1483,14 @@ func sendMessageWith(client *whatsmeow.Client, messageStore *MessageStore, recip
 
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg)
 	quotedID, quotedSender, quotedText := extractQuoted(client, msg)
+	if err := messageStore.recordExpiration(chatJID, resp.ID, msg, resp.Timestamp); err != nil {
+		return fail(fmt.Sprintf("message sent, expiry storage: %v", err))
+	}
+	if extra.ViewOnce {
+		if err := messageStore.markViewOnce(chatJID, resp.ID); err != nil {
+			return fail(fmt.Sprintf("message sent, but view-once metadata failed: %v", err))
+		}
+	}
 	if err := messageStore.StoreMessage(resp.ID, chatJID, client.Store.ID.User,
 		extractTextContent(msg), resp.Timestamp, true,
 		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
@@ -1940,6 +1978,9 @@ func receiptWho(client *whatsmeow.Client, evt *events.Receipt) string {
 }
 
 func handleReceipt(client *whatsmeow.Client, messageStore *MessageStore, evt *events.Receipt, logger waLog.Logger) {
+	if err := messageStore.viewOnceReceipt(resolveJID(client, evt.Chat).ToNonAD().String(), evt); err != nil {
+		logger.Errorf("view-once receipt: %v", err)
+	}
 	ack := receiptAck(evt.Type)
 	if ack == 0 || len(evt.MessageIDs) == 0 {
 		return
@@ -1983,6 +2024,11 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Save message to database (normalizing LID -> phone-number JID)
 	chat := resolveJID(client, msg.Info.Chat)
 	chatJID := chat.String()
+	if err := messageStore.receiveEphemeral(chatJID, msg); err != nil {
+		logger.Errorf("ephemeral metadata: %v", err)
+		return
+	}
+	once := msg.IsViewOnce || isViewOnce(msg.Message) || isViewOnce(msg.RawMessage)
 	sender := resolveJID(client, msg.Info.Sender).User
 	if msg.Info.Chat.Server == types.HiddenUserServer && chat.Server != types.HiddenUserServer {
 		// o mapa acabou de aparecer: o que ficou gravado no LID vem pra cá
@@ -2024,6 +2070,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 	// Extract text content
 	content := extractTextContent(msg.Message)
+	if once {
+		content = ""
+	}
 
 	// Extract media info
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
@@ -2088,7 +2137,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		}
 
 		// Transcrição automática: só áudio recebido em conversa 1:1
-		if autoTranscribe && mediaType == "audio" && !msg.Info.IsFromMe && chat.Server == types.DefaultUserServer {
+		if !once && autoTranscribe && mediaType == "audio" && !msg.Info.IsFromMe && chat.Server == types.DefaultUserServer {
 			go transcribeAndReply(client, messageStore, msg, chat, logger)
 		}
 
@@ -2096,7 +2145,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		// vencido — e o reupload só existe enquanto o aparelho de quem mandou ainda tem o
 		// arquivo (horas depois o celular responde NOT_FOUND). Quando a URL já nasce
 		// vencida, buscamos AGORA: é a única janela em que dá.
-		if mediaType != "" && mediaURLExpired(url, time.Now()) {
+		if !once && mediaType != "" && mediaURLExpired(url, time.Now()) {
 			go func() {
 				fmt.Printf("Media for %s arrived with an expired signature, fetching it now...\n", msg.Info.ID)
 				if _, _, _, _, err := downloadMedia(client, messageStore, msg.Info.ID, chat.String()); err != nil {
@@ -2192,6 +2241,14 @@ func (d *MediaDownloader) GetMediaType() whatsmeow.MediaType {
 
 // Function to download media from a message
 func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
+	if err := messageStore.checkNotExpired(chatJID, messageID); err != nil {
+		return false, "", "", "", err
+	}
+	if once, err := messageStore.viewOnce(chatJID, messageID); err != nil {
+		return false, "", "", "", err
+	} else if once {
+		return false, "", "", "", errors.New("visualização única não permite baixar ou encaminhar")
+	}
 	// Query the database for the message
 	var mediaType, filename, url string
 	var mediaKey, fileSHA256, fileEncSHA256 []byte
@@ -2308,6 +2365,9 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Save the downloaded media to file
+	if err := messageStore.checkNotExpired(chatJID, messageID); err != nil {
+		return false, "", "", "", err
+	}
 	if err := os.WriteFile(localPath, mediaData, 0644); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to save media file: %v", err)
 	}
@@ -2553,6 +2613,10 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 			return
 		}
 
+		if req.ViewOnce && (len(req.MediaPaths) > 0 || req.Sticker || req.MediaPath == "") {
+			http.Error(w, "visualização única exige uma foto, vídeo ou áudio", http.StatusBadRequest)
+			return
+		}
 		if len(req.MediaPaths) > 0 {
 			ok, out := sendAlbum(client, messageStore, req.Recipient, req.Message, req.MediaPaths, req.Manual)
 			w.Header().Set("Content-Type", "application/json")
@@ -2571,7 +2635,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message, _ := sendMessageWith(client, messageStore, req.Recipient, req.Message, req.MediaPath, req.ReplyTo, req.Mentions, req.Sticker, req.Manual, sendExtra{Forwarded: req.Forwarded})
+		success, message, _ := sendMessageWith(client, messageStore, req.Recipient, req.Message, req.MediaPath, req.ReplyTo, req.Mentions, req.Sticker, req.Manual, sendExtra{Forwarded: req.Forwarded, ViewOnce: req.ViewOnce})
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -2591,6 +2655,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 	registerForwardRoute(mux, client, messageStore)
 
 	registerRichRoutes(mux, client, messageStore)
+	registerEphemeralRoutes(mux, client, messageStore)
 	registerStatusRoutes(mux, client, messageStore)
 	registerProfileRoutes(mux, client)
 
@@ -3358,6 +3423,22 @@ func main() {
 		return
 	}
 	defer messageStore.Close()
+	purgeCtx, stopPurge := context.WithCancel(context.Background())
+	defer stopPurge()
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			if err := messageStore.purgeExpired(); err != nil {
+				logger.Errorf("purge temporary messages: %v", err)
+			}
+			select {
+			case <-purgeCtx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 
 	// Setup event handling for messages and history sync
 	client.EmitAppStateEventsOnFullSync = true
@@ -3378,6 +3459,12 @@ func main() {
 			return
 		}
 		switch v := evt.(type) {
+		case *events.GroupInfo:
+			if v.Ephemeral != nil {
+				if err := messageStore.setDisappearing(v.JID.String(), v.Ephemeral.DisappearingTimer, v.Timestamp.Unix()); err != nil {
+					logger.Errorf("group ephemeral: %v", err)
+				}
+			}
 		case *events.Message:
 			// Process regular messages
 			handleMessage(client, messageStore, v, logger, cfg.AutoTranscribe)
@@ -3617,6 +3704,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		// Normalize LID -> phone-number JID (see resolveJID)
 		jid = resolveJID(client, jid)
 		chatJID = jid.String()
+		if conversation.EphemeralExpiration != nil {
+			if err := messageStore.setDisappearing(chatJID, conversation.GetEphemeralExpiration(), conversation.GetEphemeralSettingTimestamp()); err != nil {
+				logger.Errorf("history ephemeral: %v", err)
+			}
+		}
 
 		// Get appropriate chat name by passing the history sync conversation directly
 		name := GetChatName(client, messageStore, jid, chatJID, conversation, "", logger)
@@ -3646,8 +3738,17 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					continue
 				}
 
+				if isViewOnce(msg.Message.Message) {
+					if err := messageStore.markViewOnce(chatJID, msg.Message.GetKey().GetID()); err != nil {
+						logger.Errorf("history view once: %v", err)
+						continue
+					}
+				}
 				// Extract text content
 				content := extractTextContent(msg.Message.Message)
+				if isViewOnce(msg.Message.Message) {
+					content = ""
+				}
 
 				// Extract media info
 				var mediaType, filename, url string
@@ -3711,6 +3812,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				}
 
 				quotedID, quotedSender, quotedText := extractQuoted(client, msg.Message.Message)
+				if err := messageStore.recordExpiration(chatJID, msgID, msg.Message.Message, timestamp); err != nil {
+					logger.Errorf("history expiry: %v", err)
+					continue
+				}
 
 				err = messageStore.StoreMessage(
 					msgID,
