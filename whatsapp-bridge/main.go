@@ -1357,7 +1357,7 @@ func sendMessageWith(client *whatsmeow.Client, messageStore *MessageStore, recip
 		// ExtendedTextMessage — Conversation puro não carrega nenhum dos dois.
 		ctxInfo := &waProto.ContextInfo{}
 		if replyTo != "" {
-			qFromMe, qSender, qText, ok := messageStore.GetMessageQuote(replyTo, recipientJID.String())
+			qFromMe, qSender, qText, qRemote, ok := messageStore.quoteForReply(replyTo, recipientJID.String())
 			if !ok {
 				return fail(fmt.Sprintf("reply_to %s não está no histórico local desta conversa", replyTo))
 			}
@@ -1372,6 +1372,9 @@ func sendMessageWith(client *whatsmeow.Client, messageStore *MessageStore, recip
 			ctxInfo.StanzaID = proto.String(replyTo)
 			ctxInfo.Participant = proto.String(participant)
 			ctxInfo.QuotedMessage = &waProto.Message{Conversation: proto.String(qText)}
+			if qRemote != "" {
+				ctxInfo.RemoteJID = proto.String(qRemote) // resposta a um status
+			}
 		}
 		for _, m := range mentions {
 			m = strings.TrimSpace(m)
@@ -2581,6 +2584,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 	registerForwardRoute(mux, client, messageStore)
 
 	registerRichRoutes(mux, client, messageStore)
+	registerStatusRoutes(mux, client, messageStore)
 	registerProfileRoutes(mux, client)
 
 	mux.HandleFunc("/api/react", func(w http.ResponseWriter, r *http.Request) {
