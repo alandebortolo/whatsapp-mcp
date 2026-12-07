@@ -2897,8 +2897,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 			http.Error(w, "Invalid request format", http.StatusBadRequest)
 			return
 		}
-		if strings.TrimSpace(req.Name) == "" || len(req.Participants) == 0 {
-			http.Error(w, "name and participants are required", http.StatusBadRequest)
+		// 07/12/2026: grupo pode nascer só com o dono (todos entram pelo link; add direto suspendeu 2 grupos)
+		if strings.TrimSpace(req.Name) == "" {
+			http.Error(w, "name is required", http.StatusBadRequest)
 			return
 		}
 		jids := make([]types.JID, 0, len(req.Participants))
