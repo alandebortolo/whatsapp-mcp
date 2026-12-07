@@ -934,6 +934,19 @@ func parseFlowParams(raw string) flowParams {
 	return p
 }
 
+// LostMessageText é o que fica no lugar da mensagem que chegou "indisponível" e que o
+// celular devolveu sem conteúdo (Message nil na resposta ao pedido de reenvio). Descartada,
+// a pessoa falava e ninguém via: 05/12/2026 o Kalleo escreveu, a saudação do WhatsApp
+// Business respondeu "só um minutinho" e nenhum agente acordou por 2 dias.
+const LostMessageText = "[mensagem não recebida] a pessoa mandou algo que não chegou aqui; veja no celular desta conta antes de responder"
+
+func lostMessageText(msg *events.Message) string {
+	if msg == nil || msg.Message != nil || msg.Info.IsFromMe || msg.UnavailableRequestID == "" {
+		return ""
+	}
+	return LostMessageText
+}
+
 // Tipos que legitimamente não têm texto: não valem uma linha de log (o bridge.log já
 // passa de 80 MB e o launchd não rotaciona nada). Qualquer outro tipo descartado é
 // candidato a buraco na conversa, como foram os menus, e por isso vira warn.
@@ -2081,6 +2094,10 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
 
 	// Skip if there's no content and no media
+	if lost := lostMessageText(msg); lost != "" && content == "" && mediaType == "" {
+		content = lost
+		logger.Warnf("mensagem que o celular devolveu vazia, guardada como aviso: %s (%s)", chatJID, msg.Info.ID)
+	}
 	if content == "" && mediaType == "" {
 		// Descartar calado foi o que escondeu os menus por meses: a conversa ficava com
 		// buracos e ninguém sabia que faltava algo. O tipo no log diz qual formato ainda
