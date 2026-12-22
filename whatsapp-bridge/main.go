@@ -259,6 +259,10 @@ func NewMessageStore(storeDir string) (*MessageStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("ephemeral migration: %w", err)
 	}
+	if err := migrateGroupInvites(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("group invites migration: %w", err)
+	}
 	return &MessageStore{db: db, storeDir: storeDir}, nil
 }
 
@@ -2044,6 +2048,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		logger.Errorf("ephemeral metadata: %v", err)
 		return
 	}
+	if err := messageStore.storeGroupInvite(msg.Info.ID, msg.Info.Sender, msg.Info.IsFromMe, msg.Message); err != nil {
+		logger.Warnf("group invite: %v", err)
+	}
 	once := msg.IsViewOnce || isViewOnce(msg.Message) || isViewOnce(msg.RawMessage)
 	sender := resolveJID(client, msg.Info.Sender).User
 	if msg.Info.Chat.Server == types.HiddenUserServer && chat.Server != types.HiddenUserServer {
@@ -2676,6 +2683,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, bindA
 
 	registerRichRoutes(mux, client, messageStore)
 	registerEphemeralRoutes(mux, client, messageStore)
+	registerGroupJoinRoute(mux, client, messageStore)
 	registerStatusRoutes(mux, client, messageStore)
 	registerProfileRoutes(mux, client)
 
@@ -3759,6 +3767,16 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					continue
 				}
 
+				key := msg.Message.GetKey()
+				inviter := key.GetParticipant()
+				if inviter == "" {
+					inviter = conversation.GetID()
+				}
+				if from, err := types.ParseJID(inviter); err == nil {
+					if err := messageStore.storeGroupInvite(key.GetID(), from, key.GetFromMe(), msg.Message.Message); err != nil {
+						logger.Warnf("history group invite: %v", err)
+					}
+				}
 				if isViewOnce(msg.Message.Message) {
 					if err := messageStore.markViewOnce(chatJID, msg.Message.GetKey().GetID()); err != nil {
 						logger.Errorf("history view once: %v", err)
