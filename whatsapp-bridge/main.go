@@ -1386,7 +1386,7 @@ func sendMessageWith(client *whatsmeow.Client, messageStore *MessageStore, recip
 				FileLength:    &resp.FileLength,
 			}
 		case mediaType == whatsmeow.MediaDocument:
-			docName := mediaPath[strings.LastIndex(mediaPath, "/")+1:]
+			docName := filepath.Base(mediaPath) // no Windows o separador é "\": cortar só em "/" mandava o caminho inteiro como nome
 			if extra.FileName != "" {
 				docName = extra.FileName // encaminhado: o nome original, não o do cache local
 			}
